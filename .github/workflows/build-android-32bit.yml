@@ -1,0 +1,357 @@
+name: Android 32 bits
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Marcar como pre-lanzamiento (dejar activado mientras pruebas)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: android32-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+name: Android 32 bits
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Marcar como pre-lanzamiento (dejar activado mientras pruebas)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: android32-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/poc-godot-4.7.2
+          key: godot-windows-4.7.2-verified-v2
+
+      # Lee la version del juego (por ejemplo 0.1.0-alpha.49) para el nombre de la release.
+      - name: Leer version del juego
+        shell: python
+        run: |
+          import os, pathlib, re, sys
+          text = pathlib.Path("game/export_presets.cfg").read_text(encoding="utf-8")
+          match = re.search(r'^version/name="([^"]+)"', text, flags=re.M)
+          if not match:
+              sys.exit("No se encontro version/name en export_presets.cfg")
+          version = match.group(1)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("GAME_VERSION=" + version + "\n")
+          print("Version del juego:", version)
+
+      # Activa armeabi-v7a (32 bits) y desactiva arm64-v8a en el preset de exportacion.
+      # Si alguna linea no existe, el paso falla en vez de compilar un APK equivocado.
+      - name: Activar arquitectura de 32 bits
+        shell: python
+        run: |
+          import pathlib, sys
+          path = pathlib.Path("game/export_presets.cfg")
+          text = path.read_text(encoding="utf-8")
+          for old, new in (("architectures/armeabi-v7a=false", "architectures/armeabi-v7a=true"),
+                           ("architectures/arm64-v8a=true", "architectures/arm64-v8a=false")):
+              if text.count(old) != 1:
+                  sys.exit("No se encontro en el preset: " + old)
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8", newline="\n")
+          print([l for l in text.splitlines() if l.startswith("architectures/")])
+
+      # Controles tactiles: el panel de acciones (Invocar, Atacar, Activar...) aparece al tocar
+      # una carta, tambien cuando solo tiene una accion. Solo afecta al modo "Menu".
+      # Con un unico atacante legal se conserva el ataque directo de un toque.
+      # Si el codigo original cambia, el paso falla sin compilar un APK a medias.
+      - name: Mejorar controles tactiles (modo Menu)
+        shell: python
+        run: |
+          import pathlib, sys
+          path = pathlib.Path("game/core/mobile_pointer.gd")
+          text = path.read_text(encoding="utf-8")
+          T = "\t"
+          edits = [
+              ("func _finish_card_tap(point: Vector2) -> void:\n",
+               "func _finish_card_tap(point: Vector2) -> void:\n"
+               + T + 'if _touch_card.begins_with("duel:") and _right_available and not _actions.is_empty() and _mode() == "menu":\n'
+               + T * 2 + '_selected_card = ""\n'
+               + T * 2 + "_show_at(point)\n"
+               + T * 2 + "return\n"),
+              ("var count := maxi(2, _actions.size())",
+               "var count := _actions.size() if not _actions.is_empty() else 2"),
+              ("_right_available = can_act and mask != 0 and (mask & (mask - 1)) != 0",
+               '_right_available = can_act and mask != 0 and ((mask & (mask - 1)) != 0 or _mode() == "menu")'),
+              (T * 2 + '_touch_card = ""\n' + T * 2 + '_selected_card = ""\n' + T + "if _right_available:\n",
+               T * 2 + '_touch_card = ""\n' + T * 2 + '_selected_card = ""\n'
+               + T * 2 + "_right_available = false  # el menu no se abre: se mantiene el toque directo\n"
+               + T + "if _right_available:\n"),
+          ]
+          for old, new in edits:
+              if text.count(old) != 1:
+                  sys.exit("No se encontro (o esta repetido) en mobile_pointer.gd: " + old[:70])
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8", newline="\n")
+          print("mobile_pointer.gd actualizado")
+
+      # Firma fija: usa TU clave (secreto ANDROID_KEYSTORE_B64) para que cada APK nuevo
+      # se instale encima del anterior sin perder partidas. El script del proyecto solo acepta
+      # la clave de su autor, asi que aqui se cambia esa huella por la de tu clave.
+      - name: Preparar clave de firma fija
+        shell: python
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          import base64, hashlib, os, pathlib, re, subprocess, sys
+          b64 = "".join(os.environ.get("KS_B64", "").split())
+          if not b64:
+              sys.exit("FALTA el secreto ANDROID_KEYSTORE_B64. Crealo en Settings > Secrets and variables > Actions (ver la guia).")
+          keystore = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release.keystore"
+          try:
+              keystore.write_bytes(base64.b64decode(b64, validate=True))
+          except Exception:
+              sys.exit("El secreto ANDROID_KEYSTORE_B64 no es base64 valido: pegalo completo, sin comillas ni espacios extra.")
+          keytool = None
+          for name in ("JAVA_HOME_21_X64", "JAVA_HOME_17_X64", "JAVA_HOME"):
+              for exe in ("keytool.exe", "keytool"):
+                  candidate = pathlib.Path(os.environ.get(name, "")) / "bin" / exe
+                  if os.environ.get(name) and candidate.is_file():
+                      keytool = str(candidate)
+                      break
+              if keytool:
+                  break
+          if not keytool:
+              sys.exit("No se encontro keytool (JDK) en el servidor")
+          result = subprocess.run([keytool, "-exportcert", "-keystore", str(keystore),
+                                   "-storepass", "android", "-alias", "androiddebugkey"],
+                                  capture_output=True)
+          if result.returncode != 0:
+              sys.exit("No se pudo leer la clave (alias androiddebugkey, contrasena android): "
+                       + result.stderr.decode(errors="replace"))
+          digest = hashlib.sha256(result.stdout).hexdigest()
+          script = pathlib.Path("tools/android/build_apk.py")
+          text = script.read_text(encoding="utf-8")
+          text, count = re.subn(r'^PUBLIC_SIGNING_CERTIFICATE = "[0-9a-f]{64}"$',
+                                'PUBLIC_SIGNING_CERTIFICATE = "' + digest + '"', text, flags=re.M)
+          if count != 1:
+              sys.exit("No se encontro PUBLIC_SIGNING_CERTIFICATE en build_apk.py")
+          script.write_text(text, encoding="utf-8", newline="\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("KEYSTORE_PATH=" + str(keystore) + "\n")
+          print("Huella SHA-256 de tu certificado de firma:", digest)
+
+      - name: Compilar APK Android
+        shell: pwsh
+        run: |
+          python tools/build_android.py --engine-cache "${{ runner.tool_cache }}/poc-godot-4.7.2" --out "$env:RUNNER_TEMP/android" --keystore "$env:KEYSTORE_PATH"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Comprobar que el APK solo contiene 32 bits
+        shell: python
+        run: |
+          import os, sys, zipfile
+          apk = os.path.join(os.environ["RUNNER_TEMP"], "android", "PowerOfChaos-Android.apk")
+          names = zipfile.ZipFile(apk).namelist()
+          abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2})
+          print("Arquitecturas dentro del APK:", abis)
+          sys.exit(0 if abis == ["armeabi-v7a"] else 1)
+
+      - name: Preparar archivos de salida
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/android/PowerOfChaos-Android.apk" "out/PowerOfChaos-Android-32bit.apk"
+          $hash = (Get-FileHash "out/PowerOfChaos-Android-32bit.apk" -Algorithm SHA256).Hash.ToLower()
+          "$hash  PowerOfChaos-Android-32bit.apk" | Set-Content -Encoding ascii "out/PowerOfChaos-Android-32bit.apk.sha256"
+
+      - name: Redactar notas de la release
+        shell: python
+        run: |
+          import hashlib, os, pathlib
+          digest = hashlib.sha256(pathlib.Path("out/PowerOfChaos-Android-32bit.apk").read_bytes()).hexdigest()
+          version = os.environ["GAME_VERSION"]
+          notes = """## Power of Chaos Remake - Android 32 bits (no oficial)
+
+          APK para dispositivos **ARM de 32 bits** (armeabi-v7a), basado en
+          [Yu-Gi-Oh-Power-of-Chaos-Remake](https://github.com/Johanfer12/Yu-Gi-Oh-Power-of-Chaos-Remake) de Johanfer12
+          (version del juego: `""" + version + """`).
+          Proyecto independiente y no oficial: sin relacion con los titulares de los juegos originales. Publicado con permiso del autor.
+
+          **No incluye ningun recurso del juego.** Necesitas tu propio archivo `.pck`, que se elige al abrir la app por primera vez.
+
+          ### Cambios respecto al APK original
+          - Compilado solo para 32 bits (el original es de 64 bits).
+          - Controles tactiles: en modo *Menu* el panel de acciones aparece al tocar una carta.
+
+          ### Instalacion
+          1. Descarga `PowerOfChaos-Android-32bit.apk` y abrelo (Android pedira permitir instalar apps desconocidas).
+          2. Abre la app y elige tu `.pck`.
+          3. Las builds 3 y posteriores comparten la misma firma y se instalan **encima** de la anterior conservando tus datos. Las builds 1 y 2 usaron claves temporales distintas: si vienes de ellas, desinstala primero.
+
+          ### Avisos
+          - No uses el boton de actualizar dentro de la app: busca versiones del autor original, que son de 64 bits.
+          - No se puede instalar junto al APK oficial: usan el mismo identificador de app y distinta firma.
+          - Rendimiento limitado en moviles modestos. Probado en un Redmi 9A (Android 10).
+
+          SHA-256 del APK: `""" + digest + """`
+          """
+          pathlib.Path("out/notes.md").write_text(notes, encoding="utf-8", newline="\n")
+
+      - name: Guardar APK como artefacto
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PowerOfChaos-Android-32bit
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # Publica el APK como "Release" para descargarlo directo desde el celular, sin ZIP.
+      # El nombre de la etiqueta incluye la version del juego para no repetir las anteriores.
+      - name: Publicar en Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = "android32-$env:GAME_VERSION-r${{ github.run_number }}"
+          $flags = @()
+          if ("${{ inputs.prerelease }}" -eq "true") { $flags += "--prerelease" } else { $flags += "--latest" }
+          gh release create $tag "out/PowerOfChaos-Android-32bit.apk" "out/PowerOfChaos-Android-32bit.apk.sha256" `
+            --target "${{ github.sha }}" @flags `
+            --title "Android 32 bits - $env:GAME_VERSION (r${{ github.run_number }})" `
+            --notes-file "out/notes.md"
+
+      - name: Guardar registros de compilacion
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-build-logs
+          path: |
+            ${{ runner.temp }}/android/work/build/*.log
+            ${{ runner.temp }}/android/work/build/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/poc-godot-4.7.2
+          key: godot-windows-4.7.2-verified-v2
+
+      # Lee la version del juego (por ejemplo 0.1.0-alpha.49) para el nombre de la release.
+      - name: Leer version del juego
+        shell: python
+        run: |
+          import os, pathlib, re, sys
+          text = pathlib.Path("game/export_presets.cfg").read_text(encoding="utf-8")
+          match = re.search(r'^version/name="([^"]+)"', text, flags=re.M)
+          if not match:
+              sys.exit("No se encontro version/name en export_presets.cfg")
+          version = match.group(1)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("GAME_VERSION=" + version + "\n")
+          print("Version del juego:", version)
+
+      # Activa armeabi-v7a (32 bits) y desactiva arm64-v8a en el preset de exportacion.
+      # Si alguna linea no existe, el paso falla en vez de compilar un APK equivocado.
+      - name: Activar arquitectura de 32 bits
+        shell: python
+        run: |
+          import pathlib, sys
+          path = pathlib.Path("game/export_presets.cfg")
+          text = path.read_text(encoding="utf-8")
+          for old, new in (("architectures/armeabi-v7a=false", "architectures/armeabi-v7a=true"),
+                           ("architectures/arm64-v8a=true", "architectures/arm64-v8a=false")):
+              if text.count(old) != 1:
+                  sys.exit("No se encontro en el preset: " + old)
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8", newline="\n")
+          print([l for l in text.splitlines() if l.startswith("architectures/")])
+
+      # Controles tactiles: el panel de acciones (Invocar, Atacar, Activar...) aparece al tocar
+      # una carta, tambien cuando solo tiene una accion. Solo afecta al modo "Menu".
+      # Con un unico atacante legal se conserva el ataque directo de un toque.
+      # Si el codigo original cambia, el paso falla sin compilar un APK a medias.
+      - name: Mejorar controles tactiles (modo Menu)
+        shell: python
+        run: |
+          import pathlib, sys
+          path = pathlib.Path("game/core/mobile_pointer.gd")
+          text = path.read_text(encoding="utf-8")
+          T = "\t"
+          edits = [
+              ("func _finish_card_tap(point: Vector2) -> void:\n",
+               "func _finish_card_tap(point: Vector2) -> void:\n"
+               + T + 'if _touch_card.begins_with("duel:") and _right_available and not _actions.is_empty() and _mode() == "menu":\n'
+               + T * 2 + '_selected_card = ""\n'
+               + T * 2 + "_show_at(point)\n"
+               + T * 2 + "return\n"),
+              ("var count := maxi(2, _actions.size())",
+               "var count := _actions.size() if not _actions.is_empty() else 2"),
+              ("_right_available = can_act and mask != 0 and (mask & (mask - 1)) != 0",
+               '_right_available = can_act and mask != 0 and ((mask & (mask - 1)) != 0 or _mode() == "menu")'),
+              (T * 2 + '_touch_card = ""\n' + T * 2 + '_selected_card = ""\n' + T + "if _right_available:\n",
+               T * 2 + '_touch_card = ""\n' + T * 2 + '_selected_card = ""\n'
+               + T * 2 + "_right_available = false  # el menu no se abre: se mantiene el toque directo\n"
+               + T + "if _right_available:\n"),
+          ]
+          for old, new in edits:
+              if text.count(old) != 1:
+                  sys.exit("No se encontro (o esta repetido) en mobile_pointer.gd: " + old[:70])
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8", newline="\n")
+          print("mobile_pointer.gd actualizado")
+
+      # Firma fija: usa TU clave (secreto ANDROID_KEYSTORE_B64) para que cada APK nuevo
+      # se instale encima del anterior sin perder partidas. El script del proyecto solo acepta
+      # la clave de su autor, asi que aqui se cambia esa huella por la de tu clave.
+      - name: Preparar clave de firma fija
+        shell: python
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          import base64, hashlib, os, pathlib, re, subprocess, sys
+          b64 = "".join(os.environ.get("KS_B64", "").split())
+          if not b64:
+              sys.exit("FALTA el secreto ANDROID_KEYSTORE_B64. Crealo en Settings > Secrets and variables > Actions (ver la guia).")
+          keystore = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release.keystore"
+          try:
+              keystore.write_bytes(base64.b64decode(b64, validate=True))
+          except Exception:
+              sys.exit("El secreto ANDROID_KEYSTORE_B64 no es base64 valido: pegalo completo, sin comillas ni espacios extra.")
+          keytool = None
+          for name in ("JAVA_HOME_21_X64", "JAVA_HOME_17_X64", "JAVA_HOME"):
+              for exe in ("keytool.exe", "keytool"):
+                  candidate = pathlib.Path(os.environ.get(name, "")) / "bin" / exe
+                  if os.environ.get(name) and candidate.is_file():
+                      keytool = str(candidate)
+                      break
+              if keytool:
+                  break
+          if not keytool:
+              sys.exit("No se encontro keytool (JDK) en el servidor")
+          result = subprocess.run([keytool, "-exportcert", "-keystore", str(keystore),
+                                   "-storepass", "android", "-alias", "androiddebugkey"],
+                                  capture_output=True)
+          if result.returncode != 0:
